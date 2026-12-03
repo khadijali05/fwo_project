@@ -1,0 +1,22 @@
+# Python environments and generated files
+.venv/
+.venv310/
+**/__pycache__/
+*.py[cod]
+
+# Local databases, logs, secrets, and editor files
+*.sqlite3
+**/logs/
+.env
+.env.*
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# Downloaded model caches
+**/easyocr_cache/
+**/florence2_cache/
+
+# Model weights are included once under Smoke-Detection/models
+/models/*.pt

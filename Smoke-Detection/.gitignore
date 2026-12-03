@@ -1,0 +1,22 @@
+# Python environments and generated Python files
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local operating data and logs
+data/
+logs/
+
+# Downloaded Florence-2 cache
+models/florence2_cache/
+models/easyocr_cache/
+
+# Editor and operating-system files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+.venv310/
+.env
+.env.*
