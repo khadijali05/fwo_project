@@ -24,7 +24,7 @@ def main():
         winreg.SetValueEx(key, 'SMOKE_DETECTION_ADMIN_USERNAME', 0, winreg.REG_SZ, username)
         winreg.SetValueEx(key, 'SMOKE_DETECTION_ADMIN_PASSWORD_HASH', 0, winreg.REG_SZ, password_hash)
     # Remove the obsolete generated login, without saving the new plaintext password.
-    for path in [ROOT / 'data' / 'LOGIN.txt', Path(r'C:\Users\skhad\Documents\Codex\2026-10-28\https-github-com-khadijali05-acet-https\outputs\App Login.txt')]:
+    for path in [ROOT / 'data' / 'LOGIN.txt']:
         try:
             path.unlink(missing_ok=True)
         except OSError:

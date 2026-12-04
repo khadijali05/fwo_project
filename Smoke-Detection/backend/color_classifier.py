@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -60,9 +61,16 @@ class SmokeColorClassifier:
         self.model: AutoModelForCausalLM | None = None
         self.processor: AutoProcessor | None = None
         self.cache_dir = self.project_root / "models" / "florence2_cache"
+        # Florence-2 generation is not safe to run from two threads at once
+        # (live event thread and Video testing page share this instance).
+        self._lock = threading.RLock()
 
     def load(self) -> None:
         """Load the existing Florence-2 checkpoint from the Hugging Face cache or download it."""
+        with self._lock:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         if self.model is not None and self.processor is not None:
             return
         try:
@@ -156,9 +164,10 @@ class SmokeColorClassifier:
         top_label = max(shares, key=shares.get)
         top_share = shares[top_label]
         try:
-            if self.model is None or self.processor is None:
-                self.load()
-            caption = self._caption(crop_bgr)
+            with self._lock:
+                if self.model is None or self.processor is None:
+                    self._load_locked()
+                caption = self._caption(crop_bgr)
         except Exception as exc:
             raise ClassifierLoadError(
                 f"Smoke pixel analysis completed, but Florence-2 captioning failed: {exc}"

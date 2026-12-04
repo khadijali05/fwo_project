@@ -13,6 +13,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .cctv_monitor import CCTVDetectionEvent
 from .finding_error import get_logger
+from .plate_reader import plate_text_label
 
 
 LOGGER = get_logger("email_alert")
@@ -138,7 +139,7 @@ class EmailAlertService:
         if not settings.enabled:
             return
         smoke_type = (event.colour.label or "Unclassified").replace("_", " ").title()
-        plate_text = event.plate.text or "Unreadable"
+        plate_text = plate_text_label(event.plate.text, event.plate.status)
         vehicle = str(event.vehicle_track_id) if event.vehicle_track_id is not None else "No confirmed vehicle"
         subject = f"Smoke detection alert | {event.camera_name}"
         body = "\n".join((
