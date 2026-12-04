@@ -48,7 +48,7 @@ def main():
     print("Starting Smoke Detection. Keep this window open. Press Ctrl+C to stop.")
     threading.Thread(target=open_when_ready, daemon=True).start()
     try:
-        return subprocess.call([sys.executable, "-m", "streamlit", "run", "dashboard.py", "--server.address=127.0.0.1", "--server.port=8501", "--server.headless=true", "--browser.gatherUsageStats=false"])
+        return subprocess.call([sys.executable, "-m", "streamlit", "run", "app.py", "--server.address=127.0.0.1", "--server.port=8501", "--server.headless=true", "--browser.gatherUsageStats=false"])
     except KeyboardInterrupt:
         return 0
 

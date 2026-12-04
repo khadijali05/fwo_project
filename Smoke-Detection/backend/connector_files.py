@@ -74,6 +74,9 @@ class ApplicationServices:
             "open_timeout_ms": self.runtime_settings.open_timeout_ms,
             "read_timeout_ms": self.runtime_settings.read_timeout_ms,
             "event_cooldown_seconds": self.runtime_settings.event_cooldown_seconds,
+            "confirm_hits": self.runtime_settings.confirm_hits,
+            "confirm_window": self.runtime_settings.confirm_window,
+            "preview_fps": self.runtime_settings.preview_fps,
         }
         default_monitor_options.update(monitor_options)
         self.detection_pipeline.load()

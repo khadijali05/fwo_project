@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
-import cv2
 from cryptography.fernet import Fernet, InvalidToken
+
+from .camera_transport import open_capture
 
 
 CAMERA_STATUSES = {
@@ -292,11 +293,7 @@ class CameraManager:
         self.set_status(camera_id, "connecting")
         cap = None
         try:
-            params = [
-                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.open_timeout_ms,
-                cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.read_timeout_ms,
-            ]
-            cap = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG, params)
+            cap = open_capture(stream_url, self.open_timeout_ms, self.read_timeout_ms)
             if not cap.isOpened():
                 status = "stream_unavailable"
                 message = "The stream could not be opened. Check the address, credentials, and camera availability."

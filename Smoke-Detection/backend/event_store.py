@@ -52,9 +52,15 @@ class EventStore:
         "snapshot_ref",
     )
 
-    def __init__(self, database_path: str | Path) -> None:
+    def __init__(self, database_path: str | Path, snapshot_dir: str | Path | None = None) -> None:
         self.database_path = Path(database_path).resolve()
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        # One full-frame JPEG per event, so false alarms can be reviewed and
+        # collected as negative examples for the next training round.
+        self.snapshot_dir = (
+            Path(snapshot_dir).resolve() if snapshot_dir is not None
+            else self.database_path.parent / "snapshots"
+        )
         self._initialize_database()
 
     def _connect(self) -> sqlite3.Connection:
@@ -120,6 +126,7 @@ class EventStore:
         event_id = str(uuid.uuid4())
         colour = event.colour
         processing_status = "processed" if colour.status != "unavailable" else "classification_unavailable"
+        snapshot_ref = self._write_snapshot(event_id, getattr(event, "snapshot_jpeg", None))
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO detection_events (
@@ -154,10 +161,28 @@ class EventStore:
                     event.plate.confidence,
                     json.dumps(event.plate.xyxy) if event.plate.xyxy is not None else None,
                     processing_status,
-                    None,
+                    snapshot_ref,
                 ),
             )
         return event_id
+
+    def _write_snapshot(self, event_id: str, jpeg: bytes | None) -> str | None:
+        if not jpeg:
+            return None
+        try:
+            self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+            (self.snapshot_dir / f"{event_id}.jpg").write_bytes(jpeg)
+        except OSError:
+            return None
+        return f"{event_id}.jpg"
+
+    def snapshot_path(self, record: dict[str, Any]) -> Path | None:
+        """Return the saved frame for an event record, if one exists on disk."""
+        reference = record.get("snapshot_ref")
+        if not reference:
+            return None
+        path = (self.snapshot_dir / Path(str(reference)).name).resolve()
+        return path if path.is_file() else None
 
     def get_event(self, event_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:

@@ -8,9 +8,12 @@ import smtplib
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pandas as pd
 import streamlit as st
 
+from backend import live_view
 from backend.authentication import (
     AdministratorAuthenticator,
     AuthenticationConfigurationError,
@@ -19,9 +22,10 @@ from backend.camera_manager import CameraConfigurationError
 from backend.connector_files import ApplicationServices
 from backend.email_alert import EmailAlertConfigurationError
 from backend.finding_error import configure_error_logging
+from backend.plate_reader import plate_text_label
 from backend.pre_checks import PreChecks
+from backend.smoke_confirmation import SmokeConfirmer
 from backend.smoke_vehicle_match import SmokeVehicleMatcher
-from backend.tracking_id import VehicleTracker
 from backend.video_processor import VideoSession
 
 
@@ -61,6 +65,186 @@ st.markdown(
     </style>
     """,
     unsafe_allow_html=True,
+)
+
+
+LIVE_PLAYER_HTML = """
+<div class="live-player">
+  <canvas role="img" aria-label="Live camera video"></canvas>
+  <div class="live-note">Waiting for video</div>
+</div>
+"""
+
+LIVE_PLAYER_CSS = """
+.live-player { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #05070a;
+               border-radius: 6px; overflow: hidden; }
+.live-player canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+.live-note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+             color: #9aa4b2; font-size: 0.85rem; text-align: center; padding: 0 1rem; }
+"""
+
+# Reads the camera's picture stream (see backend/live_view.py). Pictures are decoded in
+# the background and drawn at the pace the camera sent them, from a buffer just deep
+# enough to cover recent delivery hiccups, so playback stays even.
+LIVE_PLAYER_JS = """
+export default function (component) {
+  const { data, parentElement } = component;
+  const root = parentElement.querySelector(".live-player");
+  const canvas = root.querySelector("canvas");
+  const context = canvas.getContext("2d");
+  const note = root.querySelector(".live-note");
+  if (root.stopLiveVideo) root.stopLiveVideo();
+
+  const HEADER_BYTES = 16;     // JPEG length, picture number, camera time in ms
+  const MARGIN_MS = 60;        // buffer kept on top of the slowest recent delivery
+  const CATCH_UP = 0.03;       // when less buffer is needed, play 3% faster until it is used up
+  const MAX_QUEUED = 60;
+  let stopped = false;
+  let controller = null;
+  let epoch = "";
+  let after = "";
+  let problem = "";
+  let offset = null;           // a picture is drawn at its camera time + offset
+  const lateness = [];         // recent (arrival time - camera time)
+  const queue = [];            // pictures waiting for their moment, oldest first
+  let lastDrawnAt = performance.now();
+  let lastTick = null;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const showNote = (text) => {
+    if (note.textContent !== text) note.textContent = text;
+    note.style.display = text ? "flex" : "none";
+  };
+  const discard = (entry) => {
+    entry.dropped = true;
+    if (entry.bitmap) entry.bitmap.close();
+  };
+  const join = (a, b) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a);
+    out.set(b, a.length);
+    return out;
+  };
+
+  function receive(sentAt, jpeg) {
+    lateness.push(performance.now() - sentAt);
+    if (lateness.length > 75) lateness.shift();
+    const wanted = Math.max(...lateness) + MARGIN_MS;
+    if (offset === null || wanted > offset) offset = wanted;
+    const entry = { sentAt, bitmap: null, dropped: false };
+    queue.push(entry);
+    while (queue.length > MAX_QUEUED) discard(queue.shift());
+    createImageBitmap(new Blob([jpeg], { type: "image/jpeg" })).then(
+      (bitmap) => (entry.dropped || stopped ? bitmap.close() : (entry.bitmap = bitmap)),
+      () => (entry.dropped = true)
+    );
+  }
+
+  function tick(now) {
+    if (stopped) return;
+    if (offset !== null && lastTick !== null && lateness.length) {
+      const wanted = Math.max(...lateness) + MARGIN_MS;
+      if (wanted < offset) offset = Math.max(wanted, offset - (now - lastTick) * CATCH_UP);
+    }
+    lastTick = now;
+    let next = null;
+    while (offset !== null && queue.length && queue[0].sentAt + offset <= now) {
+      const entry = queue[0];
+      if (entry.dropped) { queue.shift(); continue; }
+      if (!entry.bitmap) break;  // still decoding: draw it on the next tick
+      queue.shift();
+      if (next) discard(next);   // running late: skip to the newest picture that is due
+      next = entry;
+    }
+    if (next) {
+      if (canvas.width !== next.bitmap.width || canvas.height !== next.bitmap.height) {
+        canvas.width = next.bitmap.width;
+        canvas.height = next.bitmap.height;
+      }
+      context.drawImage(next.bitmap, 0, 0);
+      next.bitmap.close();
+      lastDrawnAt = now;
+      canvas.style.opacity = "1";
+      showNote("");
+    } else if (now - lastDrawnAt > 3000) {
+      canvas.style.opacity = "0.35";
+      showNote(problem || "No video from this camera right now");
+    }
+    requestAnimationFrame(tick);
+  }
+
+  async function readPictures(reader, streamEpoch) {
+    let pending = new Uint8Array(0);
+    while (!stopped) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      pending = pending.length ? join(pending, value) : value;
+      while (pending.length >= HEADER_BYTES) {
+        const header = new DataView(pending.buffer, pending.byteOffset, HEADER_BYTES);
+        const size = header.getUint32(0, true);
+        if (pending.length < HEADER_BYTES + size) break;
+        receive(header.getFloat64(8, true), pending.subarray(HEADER_BYTES, HEADER_BYTES + size));
+        after = streamEpoch + ":" + header.getUint32(4, true);
+        pending = pending.subarray(HEADER_BYTES + size);
+      }
+    }
+  }
+
+  async function run() {
+    while (!stopped) {
+      if (document.visibilityState === "hidden") {
+        await sleep(300);
+        continue;
+      }
+      controller = new AbortController();
+      try {
+        const query = new URLSearchParams({ token: data.token, after });
+        const response = await fetch(data.url + "?" + query.toString(), {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (response.status !== 200 || !response.body) {
+          problem = response.status === 403 ? "Reload the page to see live video" : "Waiting for video";
+          await sleep(1000);
+          continue;
+        }
+        problem = "";
+        const streamEpoch = response.headers.get("X-Epoch") || "";
+        if (streamEpoch !== epoch) {  // the monitor was restarted: start a fresh timeline
+          epoch = streamEpoch;
+          offset = null;
+          lateness.length = 0;
+          while (queue.length) discard(queue.shift());
+        }
+        await readPictures(response.body.getReader(), streamEpoch);
+      } catch (error) {
+        if (stopped) break;
+        if (error.name !== "AbortError") {
+          problem = "Reconnecting";
+          await sleep(1000);
+        }
+      }
+    }
+  }
+
+  const onVisibility = () => {
+    if (document.visibilityState === "hidden" && controller) controller.abort();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+  requestAnimationFrame(tick);
+  run();
+  const stop = () => {
+    stopped = true;
+    document.removeEventListener("visibilitychange", onVisibility);
+    if (controller) controller.abort();
+    while (queue.length) discard(queue.shift());
+  };
+  root.stopLiveVideo = stop;
+  return stop;
+}
+"""
+
+LIVE_PLAYER = st.components.v2.component(
+    "smoke_live_player", html=LIVE_PLAYER_HTML, css=LIVE_PLAYER_CSS, js=LIVE_PLAYER_JS
 )
 
 
@@ -109,7 +293,7 @@ def _show_login() -> None:
     with st.form("admin_login"):
         username = st.text_input("Administrator username")
         password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+        submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
     if submitted:
         result = authenticator.authenticate(username, password)
         if result.authenticated:
@@ -173,7 +357,7 @@ def _camera_page(services: ApplicationServices) -> None:
                 )
             with controls:
                 left, right = st.columns(2)
-                if left.button("Test stream", key=f"test_{camera.camera_id}", use_container_width=True):
+                if left.button("Test stream", key=f"test_{camera.camera_id}", width="stretch"):
                     try:
                         result = services.camera_manager.test_connection(camera.camera_id)
                         if result.status == "connected":
@@ -185,7 +369,7 @@ def _camera_page(services: ApplicationServices) -> None:
                 if right.button(
                     "Disable" if camera.enabled else "Enable",
                     key=f"toggle_{camera.camera_id}",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     services.camera_manager.set_enabled(camera.camera_id, not camera.enabled)
                     if services.monitor is not None:
@@ -222,7 +406,7 @@ def _camera_page(services: ApplicationServices) -> None:
                         st.error(str(exc))
                     except KeyError:
                         st.error("The camera no longer exists. Refresh the page and try again.")
-                with st.popover("Remove", use_container_width=True):
+                with st.popover("Remove", width="stretch"):
                     st.warning(f"Remove {camera.display_name} from this project?")
                     if st.button("Confirm removal", key=f"remove_{camera.camera_id}", type="primary"):
                         services.camera_manager.remove_camera(camera.camera_id)
@@ -246,7 +430,7 @@ def _live_page(services: ApplicationServices) -> None:
                 for check in preflight.checks
             ]
         ),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
     left, right = st.columns(2)
@@ -254,7 +438,7 @@ def _live_page(services: ApplicationServices) -> None:
         if st.button(
             "Start live monitoring",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=not preflight.ready,
         ):
             try:
@@ -264,28 +448,93 @@ def _live_page(services: ApplicationServices) -> None:
             except Exception as exc:
                 st.error(f"Monitoring could not start: {exc}")
     with right:
-        if st.button("Stop live monitoring", use_container_width=True):
+        if st.button("Stop live monitoring", width="stretch"):
             services.close()
             st.info("Live monitoring has stopped.")
 
+    live_view.attach_monitor(services.monitor)
     if services.monitor is None:
         st.info("Monitoring is stopped. No CCTV stream is being read.")
         return
-    views = services.monitor.current_views()
+    if st.button("Reconnect stopped cameras"):
+        services.monitor.refresh()
+    if live_view.routes_enabled():
+        _smooth_live_views(services)
+    else:
+        st.caption("Started with dashboard.py, so live video refreshes twice a second. Start with app.py "
+                   "(Run Dashboard.bat does) for smooth video.")
+        _live_views(services)
+
+
+LIVE_LEGEND = (
+    "Red boxes: smoke confirmed across several analyzed frames. Amber 'Smoke?' boxes: seen once, "
+    "not yet confirmed and not saved as an event. Blue boxes: tracked vehicles."
+)
+
+
+def _live_token() -> str:
+    """This session's key for the live video streams; signing out revokes it."""
+    token = st.session_state.get("live_token")
+    if token is None or not live_view.token_valid(token):
+        token = st.session_state["live_token"] = live_view.issue_token()
+    return token
+
+
+def _smooth_live_views(services: ApplicationServices) -> None:
+    """Camera tiles that play at the camera's frame rate; only the status lines refresh."""
+    views = services.monitor.current_views() if services.monitor is not None else ()
     if not views:
         st.info("There are no cameras configured.")
-    for view in views:
-        with st.container(border=True):
+        return
+    token = _live_token()
+    columns = st.columns(2 if len(views) > 1 else 1)
+    for index, view in enumerate(views):
+        camera_id = view.camera.camera_id
+        with columns[index % len(columns)].container(border=True):
+            st.markdown(f"**{view.camera.display_name}**")
+            if view.camera.enabled:
+                LIVE_PLAYER(data={"url": f"/live-stream/{camera_id}", "token": token}, key=f"live-{camera_id}")
+            _camera_status(services, camera_id)
+    st.caption(LIVE_LEGEND)
+
+
+@st.fragment(run_every=1.0)
+def _camera_status(services: ApplicationServices, camera_id: str) -> None:
+    monitor = services.monitor
+    if monitor is None:
+        return
+    view = next((item for item in monitor.current_views() if item.camera.camera_id == camera_id), None)
+    if view is None:
+        return
+    status = view.status.replace("_", " ").title()
+    detail = view.health or view.message
+    st.caption(f"{status} · {detail}" if detail else status)
+
+
+@st.fragment(run_every=0.5)
+def _live_views(services: ApplicationServices) -> None:
+    """Redraw only the camera tiles twice a second; the rest of the page stays put."""
+    monitor = services.monitor
+    if monitor is None:
+        st.info("Monitoring is stopped. No CCTV stream is being read.")
+        return
+    views = monitor.current_views()
+    if not views:
+        st.info("There are no cameras configured.")
+        return
+    columns = st.columns(2 if len(views) > 1 else 1)
+    for index, view in enumerate(views):
+        with columns[index % len(columns)].container(border=True):
             st.markdown(f"**{view.camera.display_name}** · {view.status.replace('_', ' ').title()}")
             if view.latest_frame_jpeg:
-                st.image(view.latest_frame_jpeg, channels="RGB", use_container_width=True)
+                st.image(view.latest_frame_jpeg, width="stretch")
             elif view.message:
                 st.caption(view.message)
             else:
                 st.caption("Waiting for the first frame from this camera.")
-    if st.button("Refresh camera views"):
-        services.monitor.refresh()
-        st.rerun()
+            if view.health:
+                st.caption(view.health)
+    st.caption(LIVE_LEGEND)
 
 
 def _events_page(services: ApplicationServices) -> None:
@@ -338,12 +587,13 @@ def _events_page(services: ApplicationServices) -> None:
             "Smoke type": item["smoke_classification"] or "Unclassified",
             "Classification": item["classification_status"],
             "Plate location": item["plate_status"].replace("_", " ").title(),
-            "Plate text": item["license_plate"] or "Unreadable",
+            "Plate text": plate_text_label(item["license_plate"], item["plate_status"]),
             "Detector score": item["smoke_detector_score"],
         }
         for item in result.records
     ]
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    _event_snapshot_viewer(services, result.records)
     csv_data = services.event_store.export_csv(
         camera_id=camera_options[selected_camera],
         start_utc=start_utc,
@@ -358,6 +608,36 @@ def _events_page(services: ApplicationServices) -> None:
         file_name="smoke_detection_events.csv",
         mime="text/csv",
     )
+
+
+def _event_snapshot_viewer(services: ApplicationServices, records) -> None:
+    """Show the saved frame for one event with its smoke box drawn on it."""
+    with_snapshots = [record for record in records if services.event_store.snapshot_path(record)]
+    with st.expander(f"Review event frames ({len(with_snapshots)} saved)"):
+        if not with_snapshots:
+            st.caption("Events saved from now on include the camera frame that triggered them.")
+            return
+        labels = {
+            f"{record['timestamp_utc']} · {record['camera_name']} · score {record['smoke_detector_score']:.2f}"
+            f" · {record['event_id'][:8]}": record
+            for record in with_snapshots
+        }
+        record = labels[st.selectbox("Event", list(labels))]
+        path = services.event_store.snapshot_path(record)
+        frame = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR) if path else None
+        if frame is None:
+            st.warning("The saved frame could not be opened.")
+            return
+        x1, y1, x2, y2 = record["smoke_box"]
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (40, 60, 230), 3)
+        if record.get("plate_box"):
+            px1, py1, px2, py2 = record["plate_box"]
+            cv2.rectangle(frame, (px1, py1), (px2, py2), (60, 200, 60), 2)
+        st.image(frame, channels="BGR", width="stretch")
+        st.caption(
+            f"Saved frame: {path}. If this is a false alarm, copy the image into your training set as a "
+            "background (negative) example with an empty label file."
+        )
 
 
 def _video_page(services: ApplicationServices) -> None:
@@ -391,12 +671,14 @@ def _video_page(services: ApplicationServices) -> None:
     if st.button("Process video", type="primary"):
         progress = st.progress(0.0, text="Preparing the existing models…")
         try:
+            settings = services.runtime_settings
             services.detection_pipeline.load()
             services.color_classifier.load()
-            tracker = VehicleTracker(
-                services.detection_pipeline.vehicle_model,
-                device=services.detection_pipeline.device,
-            )
+            try:
+                services.plate_reader.load()
+            except Exception as exc:  # process without plates; each event then says plates were unavailable
+                st.warning(f"Plate reading is unavailable ({type(exc).__name__}); the video is processed without it.")
+            tracker = services.detection_pipeline.create_vehicle_tracker(settings.tracker_algorithm)
 
             def update_progress(item: object) -> None:
                 value = getattr(item, "progress", None)
@@ -409,6 +691,9 @@ def _video_page(services: ApplicationServices) -> None:
                 SmokeVehicleMatcher(),
                 services.color_classifier,
                 services.plate_reader,
+                analysis_fps=settings.analysis_fps,
+                confirmer=SmokeConfirmer(settings.confirm_hits, settings.confirm_window),
+                event_cooldown_seconds=settings.event_cooldown_seconds,
                 progress_callback=update_progress,
             )
             st.session_state["video_result"] = result
@@ -425,10 +710,23 @@ def _video_page(services: ApplicationServices) -> None:
     metrics[0].metric("Frames read", result.frames_read)
     metrics[1].metric("Frames analyzed", result.frames_analyzed)
     metrics[2].metric("Smoke events", len(result.events))
+    st.caption(
+        "As in live monitoring, repeat detections of the same vehicle, or of smoke with no vehicle, "
+        f"within {services.runtime_settings.event_cooldown_seconds:g} seconds count as one event. "
+        "The processed video still shows a box on every analyzed frame."
+    )
     if result.issues:
         for issue in result.issues:
             st.warning(issue)
     st.video(result.output_path)
+    output_path = Path(result.output_path)
+    if output_path.is_file():
+        st.download_button(
+            "Download processed video",
+            data=output_path.read_bytes(),
+            file_name=f"processed{output_path.suffix}",
+            mime="video/webm" if output_path.suffix == ".webm" else "video/mp4",
+        )
     if not result.events:
         st.info("No smoke events were returned for this video processing run.")
         return
@@ -440,12 +738,12 @@ def _video_page(services: ApplicationServices) -> None:
             "Vehicle association": event.association_status,
             "Vehicle track ID": event.vehicle_track_id,
             "Plate location": event.plate.status.replace("_", " ").title(),
-            "Plate text": event.plate.text or "Unreadable",
+            "Plate text": plate_text_label(event.plate.text, event.plate.status),
             "Detector score": event.smoke_detector_score,
         }
         for event in result.events
     ]
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 def _reports_page(services: ApplicationServices) -> None:
@@ -504,6 +802,12 @@ def _settings_page(services: ApplicationServices) -> None:
         f"`{services.runtime_settings.vehicle_confidence:.2f}` · "
         "Analysis speed: "
         f"`{services.runtime_settings.analysis_fps:g} FPS`"
+    )
+    st.write(
+        f"GPU precision: `{services.runtime_settings.precision}` · "
+        f"Smoke confirmation: `{services.runtime_settings.confirm_hits} of "
+        f"{services.runtime_settings.confirm_window}` analyzed frames · "
+        f"Event cooldown: `{services.runtime_settings.event_cooldown_seconds:g} s`"
     )
     st.divider()
     st.markdown("### Email detection alerts")
@@ -577,8 +881,9 @@ with st.sidebar:
     st.caption("Monitoring and analysis console")
     page = st.radio("Workspace", PAGE_NAMES, label_visibility="collapsed")
     st.divider()
-    if st.button("Sign out", use_container_width=True):
+    if st.button("Sign out", width="stretch"):
         st.session_state["authenticated"] = False
+        live_view.revoke_token(st.session_state.pop("live_token", None))
         st.rerun()
 
 st.markdown(

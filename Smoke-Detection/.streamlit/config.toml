@@ -1,0 +1,9 @@
+# Read when the dashboard is started from this folder (Run Dashboard.bat does this).
+
+[runner]
+# By default Streamlit runs a full Python garbage collection after every script run,
+# and the Live monitoring page refreshes its camera status lines every second. With
+# the AI models loaded, each collection freezes every thread for more than 0.1 s:
+# camera frames pile up, the video stutters and the AI analyzes fewer frames.
+# Python still collects garbage on its own; this only turns off the extra runs.
+postScriptGC = false

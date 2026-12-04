@@ -13,10 +13,42 @@ import cv2
 import numpy as np
 
 from .color_classifier import ColorResult, SmokeColorClassifier
-from .detection_pipeline import Detection, DetectionPipeline
+from .detection_pipeline import DetectionPipeline
+from .overlay import AnalysisPoint, Overlay, draw_overlay, interpolate_overlay
 from .plate_reader import PlateReader, PlateResult
+from .smoke_confirmation import SmokeConfirmer
 from .smoke_vehicle_match import SmokeVehicleMatcher
 from .tracking_id import VehicleTracker
+
+
+# Browsers play H.264 MP4 and VP8 WebM, but not OpenCV's default MPEG-4 Part 2
+# ("mp4v"), which shows up as a broken player. Try playable codecs first. On
+# Windows, H.264 comes from Media Foundation; asking for it directly avoids
+# OpenCV first trying (and loudly failing to load) the optional OpenH264 DLL.
+OUTPUT_CODECS = (
+    *((("avc1", ".mp4", cv2.CAP_MSMF),) if os.name == "nt" else ()),
+    ("avc1", ".mp4", cv2.CAP_ANY),
+    ("VP80", ".webm", cv2.CAP_ANY),
+    ("mp4v", ".mp4", cv2.CAP_ANY),
+)
+
+
+# Frames between two analyses wait in memory for the next one, so their boxes can
+# be placed between the two. When that would take more memory than this (a very
+# low analysis rate, or a 4K clip), frames are written at once with the last boxes.
+PENDING_FRAMES_BYTES = 512 * 1024 * 1024
+
+
+def open_browser_playable_writer(base_path: Path, fps: float, size: tuple[int, int]) -> tuple[cv2.VideoWriter, Path, str]:
+    """Open the first video writer whose codec a browser can play."""
+    for fourcc, suffix, backend in OUTPUT_CODECS:
+        path = base_path.with_suffix(suffix)
+        writer = cv2.VideoWriter(str(path), backend, cv2.VideoWriter_fourcc(*fourcc), fps, size)
+        if writer.isOpened():
+            return writer, path, fourcc
+        writer.release()
+        path.unlink(missing_ok=True)
+    raise RuntimeError("Could not create the temporary processed video output.")
 
 
 @dataclass(frozen=True)
@@ -67,7 +99,7 @@ class VideoSession:
         self._temporary_directory = tempfile.TemporaryDirectory(prefix="smoke-video-")
         self.directory = Path(self._temporary_directory.name)
         self.source_path = self.directory / f"source{suffix}"
-        self.output_path = self.directory / "processed.mp4"
+        self.output_path = self.directory / "processed.mp4"  # suffix follows the codec actually used
         self.source_path.write_bytes(video_bytes)
         self.closed = False
 
@@ -80,20 +112,31 @@ class VideoSession:
         plate_reader: PlateReader,
         *,
         analysis_fps: float = 5.0,
+        confirmer: SmokeConfirmer | None = None,
+        event_cooldown_seconds: float = 0.0,
         progress_callback: Callable[[VideoProgress], None] | None = None,
         stop_event: threading.Event | None = None,
     ) -> VideoProcessingResult:
-        """Process the current temporary source; the same session can be rerun."""
+        """Process the current temporary source; the same session can be rerun.
+
+        With ``event_cooldown_seconds`` > 0, events follow the live-monitoring rule:
+        at most one per vehicle (or, for smoke with no vehicle candidate, one per
+        clip) within that many seconds of video time. 0 reports every analyzed frame.
+        """
         if self.closed:
             raise RuntimeError("This video session has ended. Upload the video again to rerun it.")
         if analysis_fps <= 0:
             raise ValueError("analysis_fps must be greater than zero.")
+        if event_cooldown_seconds < 0:
+            raise ValueError("event_cooldown_seconds cannot be negative.")
         if pipeline.smoke_model is None or pipeline.vehicle_model is None:
             raise RuntimeError("Detection models must be loaded before video processing.")
 
         self.output_path.unlink(missing_ok=True)
         tracker.reset()
         matcher.reset()
+        confirmer = confirmer or SmokeConfirmer(min_hits=1, window=1)
+        confirmer.reset()
 
         capture = cv2.VideoCapture(str(self.source_path))
         if not capture.isOpened():
@@ -111,24 +154,32 @@ class VideoSession:
             raise RuntimeError("Could not read the uploaded video's frame dimensions.")
 
         frame_stride = max(1, int(round(fps / analysis_fps)))
-        writer = cv2.VideoWriter(
-            str(self.output_path),
-            cv2.VideoWriter_fourcc(*"mp4v"),
-            fps,
-            (width, height),
-        )
-        if not writer.isOpened():
+        interpolate = (frame_stride - 1) * width * height * 3 <= PENDING_FRAMES_BYTES
+        try:
+            writer, self.output_path, codec = open_browser_playable_writer(
+                self.directory / "processed", fps, (width, height)
+            )
+        except RuntimeError:
             capture.release()
-            self.output_path.unlink(missing_ok=True)
-            raise RuntimeError("Could not create the temporary processed video output.")
+            raise
 
         events: list[VideoEvent] = []
         issues: list[str] = []
         frames_read = 0
         frames_analyzed = 0
-        last_smoke: tuple[Detection, ...] = ()
-        last_vehicles = ()
+        # Frames after the last analyzed frame wait here until the next analysis, so their
+        # boxes can be interpolated between the two instead of trailing behind the vehicles.
+        previous_point: AnalysisPoint | None = None
+        pending_frames: list[tuple[int, np.ndarray]] = []
+
+        def write_pending(next_point: AnalysisPoint | None) -> None:
+            for index, pending in pending_frames:
+                writer.write(draw_overlay(pending, interpolate_overlay(previous_point, next_point, index)))
+            pending_frames.clear()
+        if codec == "mp4v":
+            issues.append("This computer has no browser-playable video encoder; download the processed video to watch it.")
         classifier_state: str = "not_loaded"
+        last_event_time: dict[tuple[str, int | None], float] = {}
         stopped_early = False
 
         try:
@@ -142,9 +193,19 @@ class VideoSession:
                 if should_analyze:
                     last_smoke = pipeline.detect_smoke(frame)
                     last_vehicles = tracker.update(frame)
-                    matches = matcher.update(frames_analyzed, last_smoke, last_vehicles)
+                    last_confirmed = confirmer.update(last_smoke)
+                    point = AnalysisPoint(frames_read, Overlay(last_vehicles, last_smoke, last_confirmed))
+                    write_pending(point)
+                    writer.write(draw_overlay(frame, point.overlay))
+                    previous_point = point
+                    matches = matcher.update(frames_analyzed, last_confirmed, last_vehicles)
                     frames_analyzed += 1
                     for match in matches:
+                        vehicle_id = match.vehicle_track_id if match.vehicle_track_id is not None else match.candidate_track_id
+                        key = ("vehicle", vehicle_id) if vehicle_id is not None else ("clip", None)
+                        if timestamp - last_event_time.get(key, float("-inf")) < event_cooldown_seconds:
+                            continue
+                        last_event_time[key] = timestamp
                         x1, y1, x2, y2 = match.smoke.xyxy
                         crop = frame[max(0, y1):min(height, y2), max(0, x1):min(width, x2)]
                         if classifier_state != "unavailable":
@@ -209,34 +270,10 @@ class VideoSession:
                             )
                         )
 
-                annotated = frame.copy()
-                for vehicle in last_vehicles:
-                    x1, y1, x2, y2 = vehicle.xyxy
-                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (220, 150, 40), 2)
-                    cv2.putText(
-                        annotated,
-                        f"{vehicle.label} | ID {vehicle.track_id}",
-                        (x1, max(18, y1 - 7)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (220, 150, 40),
-                        2,
-                        cv2.LINE_AA,
-                    )
-                for smoke in last_smoke:
-                    x1, y1, x2, y2 = smoke.xyxy
-                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (40, 60, 230), 2)
-                    cv2.putText(
-                        annotated,
-                        f"Smoke {smoke.confidence:.2f}",
-                        (x1, max(18, y1 - 7)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (40, 60, 230),
-                        2,
-                        cv2.LINE_AA,
-                    )
-                writer.write(annotated)
+                elif interpolate:
+                    pending_frames.append((frames_read, frame))
+                else:
+                    writer.write(draw_overlay(frame, interpolate_overlay(previous_point, None, frames_read)))
                 frames_read += 1
 
                 if progress_callback is not None:
@@ -251,6 +288,7 @@ class VideoSession:
                 if stop_event is not None and stop_event.is_set():
                     stopped_early = True
                     break
+            write_pending(None)  # the clip ended: hold the last boxes
         finally:
             capture.release()
             writer.release()

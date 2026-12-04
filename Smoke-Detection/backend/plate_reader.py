@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
 import easyocr
@@ -27,6 +28,20 @@ class PlateResult:
     explanation: str
     text: str | None = None
     ocr_confidence: float | None = None
+
+
+_PLATE_TEXT_LABELS = {
+    "not_checked": "Not checked (no vehicle box in this frame)",
+    "not_detected": "No plate found",
+    "unavailable": "Unavailable",
+}
+
+
+def plate_text_label(text: str | None, status: str) -> str:
+    """Plate text for display; says why there is none instead of always "Unreadable"."""
+    if text:
+        return text
+    return _PLATE_TEXT_LABELS.get(status, "Unreadable")
 
 
 class PlateReader:
@@ -52,6 +67,8 @@ class PlateReader:
         self.image_size = image_size
         self.model: YOLO | None = None
         self.ocr_reader: Any | None = None
+        # The YOLO predictor and EasyOCR keep per-call state; serialise access.
+        self._lock = threading.RLock()
 
     @property
     def checkpoint_path(self) -> Path:
@@ -63,6 +80,10 @@ class PlateReader:
 
     def load(self) -> None:
         """Load the existing plate detector and approved OCR reader once."""
+        with self._lock:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         if self.model is not None and self.ocr_reader is not None:
             return
         if not self.checkpoint_path.is_file():
@@ -97,6 +118,10 @@ class PlateReader:
         """
         if vehicle_box is None:
             return PlateResult("not_checked", None, None, "No associated vehicle was available for plate detection.")
+        with self._lock:
+            return self._locate_locked(frame, vehicle_box)
+
+    def _locate_locked(self, frame: np.ndarray, vehicle_box: tuple[int, int, int, int]) -> PlateResult:
         if self.model is None or self.ocr_reader is None:
             raise PlateReaderError("Load the plate detector and OCR reader before locating plates.")
         if frame.size == 0:
@@ -112,6 +137,7 @@ class PlateReader:
                 conf=self.confidence,
                 imgsz=self.image_size,
                 device=self.device,
+                quantize=32,
                 verbose=False,
             )[0]
         except Exception as exc:
